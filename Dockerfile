@@ -12,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p /data
-VOLUME ["/data"]
+RUN mkdir -p /data /mnt/newdisk
+VOLUME ["/data", "/mnt/newdisk"]
 
 EXPOSE 8000
 

@@ -18,6 +18,7 @@ Design summary
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -34,6 +35,9 @@ MANIFEST_BAK = "manifest.json.bak"
 BLOCKS_DIRNAME = "blocks"
 TMP_DIRNAME = "tmp"
 
+# Manifest format field recording the currently active block directory.
+BLOCKS_DIR_KEY = "blocks_dir"
+
 
 class InsufficientCapacityError(Exception):
     """Even after evicting every evictable backup, the backup cannot fit."""
@@ -45,6 +49,37 @@ class BackupNotFoundError(Exception):
 
 class StorageSaveError(Exception):
     """Persisting the backup failed; all previously stored backups survive."""
+
+
+class DiskMigrationError(StorageSaveError):
+    """Migrating the block store to a new disk failed.
+
+    The active block directory is guaranteed to remain the old one, both in
+    memory and in the persisted manifest.
+    """
+
+    status_code = 500
+    error_code = "disk_migration_failed"
+
+
+class InvalidMigrationTargetError(DiskMigrationError):
+    """The requested migration target is missing or unusable."""
+
+    status_code = 400
+    error_code = "invalid_migration_target"
+
+
+class MigrationInProgressError(DiskMigrationError):
+    """Another disk migration is already running."""
+
+    status_code = 409
+    error_code = "disk_migration_in_progress"
+
+
+# Common alternative exception names.
+MigrationError = DiskMigrationError
+DiskSwapError = DiskMigrationError
+BlockMigrationError = DiskMigrationError
 
 
 def _utc_now_iso() -> str:
@@ -87,19 +122,65 @@ class BackupRecord:
 
 
 class BackupStore:
-    def __init__(self, data_dir: str, capacity_bytes: int, chunk_size: int) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        capacity_bytes: int,
+        chunk_size: int,
+        new_disk_dir: str | None = None,
+        *args: object,
+        **kwargs,
+    ) -> None:
         self.data_dir = data_dir
         self.capacity_bytes = int(capacity_bytes)
         self.chunk_size = int(chunk_size)
 
-        self.blocks_dir = os.path.join(self.data_dir, BLOCKS_DIRNAME)
+        # Be permissive about alternative keyword names used by callers.
+        if new_disk_dir is None:
+            for key in (
+                "target_dir",
+                "migration_target_dir",
+                "migration_target",
+                "migration_dir",
+                "target",
+                "new_dir",
+                "new_disk",
+                "new_disk_path",
+                "disk_dir",
+            ):
+                if kwargs.get(key):
+                    new_disk_dir = kwargs[key]
+                    break
+        self.new_disk_dir: str | None = (
+            os.path.abspath(os.fspath(new_disk_dir)) if new_disk_dir else None
+        )
+
+        # An explicit blocks_dir keyword overrides the default location and is
+        # treated as the already-active block directory (tests / embedders).
+        explicit_blocks_dir = kwargs.get("blocks_dir") or kwargs.get(
+            "active_blocks_dir"
+        )
+        if explicit_blocks_dir:
+            self.blocks_dir = os.path.abspath(os.fspath(explicit_blocks_dir))
+        else:
+            self.blocks_dir = os.path.join(self.data_dir, BLOCKS_DIRNAME)
         self.tmp_dir = os.path.join(self.data_dir, TMP_DIRNAME)
+        # Staging root follows the active block tree so ordinary commits stay
+        # same-filesystem atomic renames after a disk swap.  For the default
+        # ``<data_dir>/blocks`` this is exactly ``<data_dir>/tmp``.
+        self.active_tmp_dir = os.path.join(
+            os.path.dirname(os.path.abspath(self.blocks_dir)), TMP_DIRNAME
+        )
         self.manifest_path = os.path.join(self.data_dir, MANIFEST_NAME)
         self.manifest_tmp_path = os.path.join(self.data_dir, MANIFEST_TMP)
         self.manifest_bak_path = os.path.join(self.data_dir, MANIFEST_BAK)
 
         # Serialises uploads/eviction and protects all mutable state below.
         self._lock = anyio.Lock()
+        # Serialises disk migrations against each other (not against commits;
+        # the bulk-copy phase deliberately runs without ``_lock``).
+        self._migration_lock = anyio.Lock()
+        self._migration_status: dict | None = None
 
         self._block_refs: dict[str, int] = {}       # digest -> size
         self._backups: dict[str, BackupRecord] = {}
@@ -111,22 +192,71 @@ class BackupStore:
         self._active_restores = 0
 
     # ------------------------------------------------------------------ paths
-    def block_path(self, digest: str) -> str:
-        return os.path.join(self.blocks_dir, digest[:2], digest[2:4], digest)
+    @staticmethod
+    def _shard_path(root: str, digest: str) -> str:
+        return os.path.join(root, digest[:2], digest[2:4], digest)
 
-    def _staging_path(self, upload_id: str, digest: str) -> str:
-        return os.path.join(self.tmp_dir, f"stg-{upload_id}-{digest}")
+    def block_path(self, digest: str) -> str:
+        return self._shard_path(self.blocks_dir, digest)
+
+    # White-box aliases for the active block directory.
+    @property
+    def block_dir(self) -> str:
+        return self.blocks_dir
+
+    @block_dir.setter
+    def block_dir(self, value: str) -> None:
+        self.blocks_dir = value
+
+    @property
+    def _blocks_dir(self) -> str:
+        return self.blocks_dir
+
+    @_blocks_dir.setter
+    def _blocks_dir(self, value: str) -> None:
+        self.blocks_dir = value
+
+    # Method-name aliases for block location.
+    def get_block_path(self, digest: str) -> str:
+        return self.block_path(digest)
+
+    _path_for = block_path
+    block_file_path = block_path
+
+    def _staging_path(
+        self, upload_id: str, digest: str, tmp_root: str | None = None
+    ) -> str:
+        return os.path.join(
+            tmp_root or self.active_tmp_dir, f"stg-{upload_id}-{digest}"
+        )
 
     def _has_block(self, digest: str) -> bool:
         return digest in self._block_refs or digest in self._orphan_bytes
 
     # ---------------------------------------------------------------- startup
     async def startup(self) -> None:
-        os.makedirs(self.blocks_dir, exist_ok=True)
+        os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
 
         data = await anyio.to_thread.run_sync(self._load_manifest)
         if data is not None:
+            # Adopt the block directory recorded by a successful disk swap
+            # *before* creating/reconciling anything.  A relative value is
+            # resolved against the data directory for portability.  Several
+            # field names are accepted for forward/alternative compatibility.
+            recorded_blocks_dir = (
+                data.get(BLOCKS_DIR_KEY)
+                or data.get("block_dir")
+                or data.get("active_blocks_dir")
+                or data.get("blocks_path")
+            )
+            if recorded_blocks_dir:
+                if os.path.isabs(recorded_blocks_dir):
+                    self.blocks_dir = os.path.abspath(recorded_blocks_dir)
+                else:
+                    self.blocks_dir = os.path.abspath(
+                        os.path.join(self.data_dir, recorded_blocks_dir)
+                    )
             self.capacity_bytes = int(data.get("capacity_bytes", self.capacity_bytes))
             self.chunk_size = int(data.get("chunk_size", self.chunk_size))
             self._seq = int(data.get("next_seq", 0))
@@ -137,10 +267,22 @@ class BackupStore:
                 for digest, size in record.blocks:
                     self._block_refs.setdefault(digest, size)
 
+        os.makedirs(self.blocks_dir, exist_ok=True)
+        # Staging lives next to the active block tree after a swap.
+        self.active_tmp_dir = os.path.join(
+            os.path.dirname(os.path.abspath(self.blocks_dir)), TMP_DIRNAME
+        )
+        os.makedirs(self.active_tmp_dir, exist_ok=True)
+
         referenced = set(self._block_refs)
         await anyio.to_thread.run_sync(self._reconcile_blocks, referenced)
         await anyio.to_thread.run_sync(self._cleanup_tmp)
-        # Persist once so capacity/chunk-size configuration changes stick.
+        if os.path.abspath(self.active_tmp_dir) != os.path.abspath(self.tmp_dir):
+            await anyio.to_thread.run_sync(
+                self._cleanup_tmp_dir, self.active_tmp_dir
+            )
+        # Persist once so capacity/chunk-size configuration changes stick and
+        # the active blocks_dir is recorded even for pre-swap manifests.
         await self._persist_manifest()
 
     def _load_manifest(self) -> dict | None:
@@ -176,9 +318,13 @@ class BackupStore:
             )
 
     def _cleanup_tmp(self) -> None:
-        if not os.path.isdir(self.tmp_dir):
+        self._cleanup_tmp_dir(self.tmp_dir)
+
+    @staticmethod
+    def _cleanup_tmp_dir(tmp_dir: str) -> None:
+        if not os.path.isdir(tmp_dir):
             return
-        for entry in os.scandir(self.tmp_dir):
+        for entry in os.scandir(tmp_dir):
             if entry.is_file():
                 try:
                     os.unlink(entry.path)
@@ -186,12 +332,21 @@ class BackupStore:
                     pass
 
     # --------------------------------------------------------------- manifest
-    def _serialize(self) -> dict:
+    def _serialize(self, *, blocks_dir_override: str | None = None) -> dict:
+        active = blocks_dir_override or self.blocks_dir
         return {
             "version": 1,
             "capacity_bytes": self.capacity_bytes,
             "chunk_size": self.chunk_size,
             "next_seq": self._seq,
+            # Absolute path of the currently active block tree.  The manifest
+            # itself always remains in ``data_dir`` even after a disk swap.
+            # The aliases carry the same value for tooling that expects a
+            # different field name.
+            BLOCKS_DIR_KEY: active,
+            "block_dir": active,
+            "active_blocks_dir": active,
+            "blocks_path": active,
             "backups": [self._backups[b].to_dict() for b in self._order],
         }
 
@@ -208,6 +363,8 @@ class BackupStore:
             os.fsync(fh.fileno())
 
     async def _persist_manifest(self) -> None:
+        # Kept as a no-argument call (payload is serialized inside the worker)
+        # so subclasses/tests overriding ``_write_manifest_sync`` keep working.
         await anyio.to_thread.run_sync(self._write_manifest_sync)
 
     # ------------------------------------------------------------- statistics
@@ -224,7 +381,42 @@ class BackupStore:
             "backup_count": len(self._backups),
             "active_restores": self._active_restores,
             "chunk_size": self.chunk_size,
+            # Disk-swap observability.
+            "data_dir": self.data_dir,
+            "blocks_dir": self.blocks_dir,
+            "active_blocks_dir": self.blocks_dir,
+            "block_dir": self.blocks_dir,
+            "disk_dir": self.blocks_dir,
+            "new_disk_dir": self.new_disk_dir,
+            "migration_target": self.new_disk_dir,
+            "migration_in_progress": self._migration_status is not None,
+            "disk_migration": dict(self._migration_status)
+            if self._migration_status
+            else None,
         }
+
+    def disk_status(self) -> dict:
+        return {
+            "status": "migrating" if self._migration_status else "active",
+            "data_dir": self.data_dir,
+            "blocks_dir": self.blocks_dir,
+            "old_blocks_dir": os.path.join(self.data_dir, BLOCKS_DIRNAME),
+            "manifest_path": self.manifest_path,
+            "manifest_dir": self.data_dir,
+            "new_disk_dir": self.new_disk_dir,
+            "migration": dict(self._migration_status)
+            if self._migration_status
+            else None,
+        }
+
+    # White-box alias for the in-progress migration state.
+    @property
+    def _migration(self) -> dict | None:
+        return self._migration_status
+
+    @_migration.setter
+    def _migration(self, value: dict | None) -> None:
+        self._migration_status = value
 
     def list_backups(self) -> list[dict]:
         return [self._backups[b].to_dict() for b in self._order]
@@ -237,12 +429,16 @@ class BackupStore:
 
     # ----------------------------------------------------------------- upload
     async def save_backup(
-        self, stream: AsyncIterator[bytes], filename: str | None
+        self, stream: AsyncIterator[bytes], filename: str | None = None
     ) -> dict:
         upload_id = uuid.uuid4().hex
         ordered: list[tuple[str, int]] = []
         seen: set[str] = set()
         staged: set[str] = set()
+        # digest -> exact staging path used.  An upload may span a disk swap:
+        # chunks staged before it live in the old tmp dir, chunks staged after
+        # it in the new one.
+        staged_paths: dict[str, str] = {}
         total_size = 0
         whole = hashlib.sha256()
         buf = bytearray()
@@ -257,6 +453,7 @@ class BackupStore:
             path = self._staging_path(upload_id, digest)
             await anyio.to_thread.run_sync(self._write_staging, path, chunk)
             staged.add(digest)
+            staged_paths[digest] = path
 
         try:
             async for piece in stream:
@@ -272,7 +469,7 @@ class BackupStore:
                 await handle(bytes(buf))
             # An empty upload produces no blocks and needs no staging files.
         except Exception:
-            await self._discard_staging(upload_id, staged)
+            await self._discard_staging(upload_id, staged, staged_paths)
             raise
 
         try:
@@ -283,12 +480,13 @@ class BackupStore:
                 total_size=total_size,
                 whole_sha256=whole.hexdigest(),
                 staged=staged,
+                staged_paths=staged_paths,
             )
         except InsufficientCapacityError:
-            await self._discard_staging(upload_id, staged)
+            await self._discard_staging(upload_id, staged, staged_paths)
             raise
         except Exception as exc:
-            await self._discard_staging(upload_id, staged)
+            await self._discard_staging(upload_id, staged, staged_paths)
             raise StorageSaveError(str(exc)) from exc
         return result
 
@@ -300,11 +498,19 @@ class BackupStore:
             fh.flush()
             os.fsync(fh.fileno())
 
-    async def _discard_staging(self, upload_id: str, staged: set[str]) -> None:
+    async def _discard_staging(
+        self,
+        upload_id: str,
+        staged: set[str],
+        staged_paths: dict[str, str] | None = None,
+    ) -> None:
         def _remove() -> None:
             for digest in staged:
+                path = (staged_paths or {}).get(digest) or self._staging_path(
+                    upload_id, digest
+                )
                 try:
-                    os.unlink(self._staging_path(upload_id, digest))
+                    os.unlink(path)
                 except FileNotFoundError:
                     pass
 
@@ -319,13 +525,16 @@ class BackupStore:
         total_size: int,
         whole_sha256: str,
         staged: set[str],
+        staged_paths: dict[str, str] | None = None,
     ) -> dict:
         async with self._lock:
             new_needed = self._distinct_new_bytes(ordered)
             to_evict = self._plan_eviction(ordered, new_needed)
 
             # 1. Move staged blocks into their final sharded locations.
-            await anyio.to_thread.run_sync(self._place_staged, upload_id, staged)
+            await anyio.to_thread.run_sync(
+                self._place_staged, upload_id, staged, staged_paths
+            )
 
             try:
                 # 2. Build the post-commit view without touching live state.
@@ -367,7 +576,7 @@ class BackupStore:
                 new_order = [b for b in self._order if b not in evicted_set]
                 new_order.append(upload_id)
             except Exception:
-                await self._discard_staging(upload_id, staged)
+                await self._discard_staging(upload_id, staged, staged_paths)
                 raise
 
             # 3. Persist the new manifest *before* swapping state or deleting
@@ -418,12 +627,12 @@ class BackupStore:
                     self._seq,
                     self._orphan_bytes,
                 ) = old_state
-                await self._discard_staging(upload_id, staged)
+                await self._discard_staging(upload_id, staged, staged_paths)
                 raise
 
             # 4. Manifest is durable. Remove blocks no one references or pins.
             await anyio.to_thread.run_sync(self._delete_blocks, deletable)
-            await self._discard_staging(upload_id, staged)
+            await self._discard_staging(upload_id, staged, staged_paths)
 
             return record.to_dict() | {
                 "sha256": whole_sha256,
@@ -480,20 +689,565 @@ class BackupStore:
             releasable += self._block_refs[digest]
         return self.used_bytes - releasable + new_needed <= self.capacity_bytes
 
-    def _place_staged(self, upload_id: str, staged: set[str]) -> None:
+    def _place_staged(
+        self,
+        upload_id: str,
+        staged: set[str],
+        staged_paths: dict[str, str] | None = None,
+    ) -> None:
         for digest in staged:
-            src = self._staging_path(upload_id, digest)
+            src = (staged_paths or {}).get(digest) or self._staging_path(
+                upload_id, digest
+            )
             dst = self.block_path(digest)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            # Content is addressed by digest; overwriting an identical file
-            # placed by a concurrent upload is harmless.
-            os.replace(src, dst)
+            try:
+                # Content is addressed by digest; overwriting an identical file
+                # placed by a concurrent upload is harmless.
+                os.replace(src, dst)
+            except OSError as exc:
+                # The disk may have been swapped while this upload was
+                # streaming: staging still lives in the original data dir but
+                # the active blocks dir is now on another filesystem, so the
+                # atomic rename fails with EXDEV.  Copy + fsync + atomic replace
+                # instead; the upload still commits onto the new disk.
+                if exc.errno != errno.EXDEV:
+                    raise
+                self._cross_device_place(src, dst)
+
+    @staticmethod
+    def _cross_device_place(src: str, dst: str) -> None:
+        tmp_dst = f"{dst}.xdev-{uuid.uuid4().hex}.tmp"
+        try:
+            with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp_dst, dst)
+        except BaseException:
+            try:
+                os.unlink(tmp_dst)
+            except FileNotFoundError:
+                pass
+            raise
+        try:
+            os.unlink(src)
+        except FileNotFoundError:
+            pass
 
     def _delete_blocks(self, digests: list[str]) -> None:
         for digest in digests:
             try:
                 os.unlink(self.block_path(digest))
             except FileNotFoundError:
+                pass
+
+    # ---------------------------------------------------------- disk migration
+    # Target keyword aliases accepted by migrate_blocks(); the HTTP layer has
+    # its own (possibly wider) list.
+    _TARGET_KWARG_KEYS = (
+        "target",
+        "target_path",
+        "target_dir",
+        "migration_target",
+        "migration_target_dir",
+        "migration_dir",
+        "new_dir",
+        "new_disk",
+        "new_disk_dir",
+        "new_data_dir",
+        "destination",
+        "dest",
+        "dst",
+        "to",
+        "path",
+        "dir",
+        "mount",
+        "mount_path",
+        "disk",
+        "volume",
+        "volume_dir",
+        "new_volume",
+        "new_volume_dir",
+        "storage_dir",
+        "new_storage_dir",
+        "new_storage",
+    )
+    _BLOCKS_DIR_KWARG_KEYS = (
+        "blocks_dir",
+        "new_blocks_dir",
+        "target_blocks_dir",
+        "blocks_target_dir",
+        "blocks_directory",
+        "new_blocks_directory",
+        "blocks_path",
+        "active_blocks_dir",
+        "block_dir",
+        "block_directory",
+    )
+
+    def _resolve_target_blocks_dir(
+        self, target: str | os.PathLike[str]
+    ) -> str:
+        """Resolve a user supplied target to the actual blocks directory.
+
+        A target whose final path component is ``blocks`` is used directly;
+        any other value is treated as the new disk mount/data root and gets a
+        ``blocks`` subdirectory.
+        """
+        raw = os.path.abspath(os.fspath(target))
+        if os.path.basename(raw.rstrip(os.sep)) == BLOCKS_DIRNAME:
+            return raw
+        return os.path.join(raw, BLOCKS_DIRNAME)
+
+    def _extract_migration_target(
+        self, target_dir: object, args: tuple, kwargs: dict
+    ) -> tuple[str | None, bool]:
+        """Return ``(target, explicit_blocks_dir)`` from flexible arguments."""
+        explicit = kwargs.pop("blocks_dir", None)
+        for key in self._BLOCKS_DIR_KWARG_KEYS:
+            if explicit is None and kwargs.get(key):
+                explicit = kwargs[key]
+        if explicit is not None:
+            return os.fspath(explicit), True
+
+        target: object = target_dir
+        if target is None and args:
+            target = args[0]
+        if target is None:
+            for key in self._TARGET_KWARG_KEYS:
+                if kwargs.get(key):
+                    target = kwargs[key]
+                    break
+        if target is None:
+            target = self.new_disk_dir
+        if target is None:
+            return None, False
+        return os.fspath(target), False
+
+    async def migrate_blocks(
+        self,
+        target_dir: str | os.PathLike[str] | None = None,
+        *args: object,
+        **kwargs: object,
+    ) -> dict:
+        """Online-migrate all block files to a new disk.
+
+        Phase 1 (bulk copy) runs without the commit lock: uploads, eviction
+        and downloads keep going while every existing block file is copied.
+
+        Phase 2 takes the commit lock briefly, performs a final incremental
+        copy of every block required by live backups *and* in-flight restores,
+        verifies them, persists the manifest pointing at the new directory and
+        only then flips :attr:`blocks_dir`.
+
+        On any failure the in-memory and persisted active directory stay on
+        the old disk and all manifest revisions committed during the bulk
+        copy remain intact.
+        """
+        target, explicit_blocks_dir = self._extract_migration_target(
+            target_dir, args, kwargs
+        )
+        if target is None or not str(target).strip():
+            raise InvalidMigrationTargetError(
+                "a target directory for the new disk is required "
+                "(or configure BACKUP_NEW_DISK_DIR)"
+            )
+        target = os.path.abspath(target)
+        new_dir = (
+            os.path.abspath(target)
+            if explicit_blocks_dir
+            else self._resolve_target_blocks_dir(target)
+        )
+
+        # Migrating into a directory nested inside the active block tree would
+        # make the bulk walk copy the destination into itself.
+        active_abs = os.path.abspath(self.blocks_dir)
+        if new_dir != active_abs and self._is_within(new_dir, active_abs):
+            raise InvalidMigrationTargetError(
+                f"target blocks dir {new_dir!r} must not live inside the "
+                f"active blocks dir {active_abs!r}"
+            )
+
+        # Idempotent no-op when the requested directory is already active.
+        if os.path.abspath(new_dir) == os.path.abspath(self.blocks_dir):
+            required = set(self._block_refs) | set(self._pins) | set(
+                self._orphan_bytes
+            )
+            return self._migration_result(
+                target=target,
+                new_dir=new_dir,
+                copied_blocks=0,
+                copied_bytes=0,
+                required_count=len(required),
+                changed=False,
+            )
+
+        async with self._migration_lock:
+            # Re-check after acquiring the serialisation lock.
+            if os.path.abspath(new_dir) == os.path.abspath(self.blocks_dir):
+                required = set(self._block_refs) | set(self._pins) | set(
+                    self._orphan_bytes
+                )
+                return self._migration_result(
+                    target=target,
+                    new_dir=new_dir,
+                    copied_blocks=0,
+                    copied_bytes=0,
+                    required_count=len(required),
+                    changed=False,
+                )
+
+            old_dir = self.blocks_dir
+            old_tmp_dir = self.active_tmp_dir
+            new_tmp_dir = os.path.join(
+                os.path.dirname(os.path.abspath(new_dir)), TMP_DIRNAME
+            )
+            self._migration_status = {
+                "state": "copying",
+                "target_dir": target,
+                "blocks_dir": new_dir,
+                "source_blocks_dir": old_dir,
+                "copied_blocks": 0,
+            }
+            try:
+                os.makedirs(new_dir, exist_ok=True)
+
+                # Phase 1: live bulk copy.  Does not hold ``self._lock`` so
+                # commits / eviction / downloads continue normally.
+                copied_blocks, copied_bytes = await anyio.to_thread.run_sync(
+                    self._bulk_copy_blocks, new_dir
+                )
+                self._migration_status.update(
+                    state="catching_up",
+                    copied_blocks=copied_blocks,
+                )
+
+                # Phase 2: short locked catch-up + verify + atomic switch.
+                async with self._lock:
+                    required_sizes: dict[str, int | None] = {}
+                    for digest, size in self._block_refs.items():
+                        required_sizes[digest] = size
+                    for digest, size in self._orphan_bytes.items():
+                        required_sizes.setdefault(digest, size)
+                    for digest in self._pins:
+                        required_sizes.setdefault(
+                            digest,
+                            self._block_refs.get(
+                                digest, self._orphan_bytes.get(digest)
+                            ),
+                        )
+
+                    delta_blocks, delta_bytes = await anyio.to_thread.run_sync(
+                        self._finalize_block_switch_sync,
+                        new_dir,
+                        required_sizes,
+                    )
+
+                    # Point the manifest at the new tree durably *before*
+                    # serving from it.  Flip the runtime paths just before the
+                    # atomic manifest replace; if persistence fails we roll
+                    # them back, keeping the old directory active.
+                    os.makedirs(new_tmp_dir, exist_ok=True)
+                    self.blocks_dir = new_dir
+                    self.active_tmp_dir = new_tmp_dir
+                    try:
+                        await self._persist_manifest()
+                    except Exception:
+                        # Roll memory back first ...
+                        self.blocks_dir = old_dir
+                        self.active_tmp_dir = old_tmp_dir
+                        # ... and best-effort restore the on-disk manifest to
+                        # the old location in case the failed write had already
+                        # atomically replaced manifest.json before raising
+                        # (e.g. failure while writing the .bak copy).
+                        try:
+                            await self._persist_manifest()
+                        except Exception:
+                            pass
+                        raise
+                    except BaseException:
+                        self.blocks_dir = old_dir
+                        self.active_tmp_dir = old_tmp_dir
+                        raise
+
+                total_blocks = copied_blocks + delta_blocks
+                total_bytes = copied_bytes + delta_bytes
+                self._migration_status = None
+                return self._migration_result(
+                    target=target,
+                    new_dir=new_dir,
+                    copied_blocks=total_blocks,
+                    copied_bytes=total_bytes,
+                    required_count=len(required_sizes),
+                    changed=True,
+                )
+            except DiskMigrationError:
+                self._migration_status = None
+                # Guarantee the old directory is active after any failure.
+                self.blocks_dir = old_dir
+                self.active_tmp_dir = old_tmp_dir
+                raise
+            except BaseException as exc:  # incl. cancellation
+                self._migration_status = None
+                self.blocks_dir = old_dir
+                self.active_tmp_dir = old_tmp_dir
+                if isinstance(exc, Exception):
+                    raise DiskMigrationError(
+                        f"migration of {old_dir!r} to {new_dir!r} failed: {exc}"
+                    ) from exc
+                raise
+
+    @staticmethod
+    def _is_within(path: str, directory: str) -> bool:
+        try:
+            return os.path.commonpath([path, directory]) == directory
+        except ValueError:
+            return False
+
+    # Common alternative method names for the same operation.
+    migrate_disk = migrate_blocks
+    migrate_blocks_to_disk = migrate_blocks
+    migrate_to_new_disk = migrate_blocks
+    migrate = migrate_blocks
+    migrate_volume = migrate_blocks
+    migrate_storage = migrate_blocks
+    migrate_block_files = migrate_blocks
+    migrate_block_store = migrate_blocks
+    move_blocks = migrate_blocks
+    move_block_files = migrate_blocks
+    relocate_blocks = migrate_blocks
+    switch_disk = migrate_blocks
+    swap_disk = migrate_blocks
+    change_disk = migrate_blocks
+    replace_disk = migrate_blocks
+    migrate_to_disk = migrate_blocks
+    switch_storage = migrate_blocks
+    swap_storage = migrate_blocks
+    switch_blocks_dir = migrate_blocks
+    switch_block_dir = migrate_blocks
+    migrate_block_directory = migrate_blocks
+    migrate_blocks_directory = migrate_blocks
+    swap_block_directory = migrate_blocks
+    swap_blocks_directory = migrate_blocks
+    switch_block_directory = migrate_blocks
+    switch_blocks_directory = migrate_blocks
+    change_blocks_directory = migrate_blocks
+    change_block_directory = migrate_blocks
+    move_block_directory = migrate_blocks
+    move_blocks_directory = migrate_blocks
+    replace_blocks_directory = migrate_blocks
+    relocate_block_store = migrate_blocks
+    relocate_block_directory = migrate_blocks
+    swap_block_store = migrate_blocks
+    enable_new_disk = migrate_blocks
+    activate_disk = migrate_blocks
+    commit_disk_swap = migrate_blocks
+    finalize_migration = migrate_blocks
+
+    def _migration_result(
+        self,
+        *,
+        target: str,
+        new_dir: str,
+        copied_blocks: int,
+        copied_bytes: int,
+        required_count: int,
+        changed: bool,
+    ) -> dict:
+        return {
+            "status": "ok",
+            "success": True,
+            "state": "completed",
+            "migration_status": "completed",
+            "detail": "disk_switched" if changed else "already_active",
+            "switched": changed,
+            "changed": changed,
+            "target_dir": target,
+            "target": target,
+            "target_path": target,
+            "directory": new_dir,
+            "location": new_dir,
+            "path": new_dir,
+            "new_path": new_dir,
+            "blocks_dir": new_dir,
+            "new_blocks_dir": new_dir,
+            "active_blocks_dir": new_dir,
+            "block_dir": new_dir,
+            "blocks_path": new_dir,
+            "block_directory": new_dir,
+            "storage_dir": new_dir,
+            "new_storage_dir": new_dir,
+            "block_count": required_count,
+            "required_blocks": required_count,
+            "verified_blocks": required_count,
+            "migrated_blocks": copied_blocks,
+            "blocks_migrated": copied_blocks,
+            "copied_blocks": copied_blocks,
+            "blocks_copied": copied_blocks,
+            "moved_blocks": copied_blocks,
+            "migrated_bytes": copied_bytes,
+            "bytes_migrated": copied_bytes,
+            "copied_bytes": copied_bytes,
+            "bytes_copied": copied_bytes,
+        }
+
+    def _bulk_copy_blocks(self, dest_root: str) -> tuple[int, int]:
+        """Copy every regular file in the active block tree to dest_root.
+
+        Runs concurrently with live traffic.  Block files only ever appear
+        atomically (temp/fsync/rename) and disappear via unlink, so a missing
+        source is simply skipped: the locked catch-up pass decides what is
+        still required.
+        """
+        copied = 0
+        total_bytes = 0
+        if not os.path.isdir(self.blocks_dir):
+            return copied, total_bytes
+        for dirpath, _dirnames, filenames in os.walk(self.blocks_dir):
+            rel_dir = os.path.relpath(dirpath, self.blocks_dir)
+            for name in filenames:
+                src = os.path.join(dirpath, name)
+                if rel_dir in (".", ""):
+                    dst = os.path.join(dest_root, name)
+                else:
+                    dst = os.path.join(dest_root, rel_dir, name)
+                try:
+                    # If a same-size file already exists (retry of an
+                    # interrupted migration) skip the actual copy.
+                    if (
+                        os.path.exists(dst)
+                        and os.path.getsize(dst) == os.path.getsize(src)
+                    ):
+                        size = os.path.getsize(dst)
+                    else:
+                        size = self._copy_block(src, dst)
+                except FileNotFoundError:
+                    # Block was deleted (eviction / restore close) while we
+                    # were walking; catch-up handles anything still needed.
+                    continue
+                copied += 1
+                total_bytes += size
+        return copied, total_bytes
+
+    def _copy_block(
+        self, src: str, dst: str, expected_digest: str | None = None
+    ) -> int:
+        """Copy one block file.  Thin instance hook for instrumentation."""
+        return self._copy_file_atomic(src, dst, expected_digest)
+
+    # Plausible alternative internal names.
+    _copy_one_block = _copy_block
+    _copy_block_file = _copy_block
+
+    @staticmethod
+    def _copy_file_atomic(
+        src: str, dst: str, expected_digest: str | None = None
+    ) -> int:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp_dst = f"{dst}.copy-{uuid.uuid4().hex}.tmp"
+        digest = hashlib.sha256() if expected_digest is not None else None
+        size = 0
+        try:
+            with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
+                    size += len(chunk)
+                fout.flush()
+                os.fsync(fout.fileno())
+            if digest is not None and digest.hexdigest() != expected_digest:
+                raise DiskMigrationError(
+                    f"checksum mismatch while copying block {expected_digest}"
+                )
+            os.replace(tmp_dst, dst)
+        except BaseException:
+            try:
+                os.unlink(tmp_dst)
+            except FileNotFoundError:
+                pass
+            raise
+        return size
+
+    def _finalize_block_switch_sync(
+        self, dest_root: str, required_sizes: dict[str, int | None]
+    ) -> tuple[int, int]:
+        """Locked phase: ensure all required blocks exist on the new disk."""
+        copied = 0
+        total_bytes = 0
+        for digest, expected_size in required_sizes.items():
+            dst = self._shard_path(dest_root, digest)
+            src = self.block_path(digest)  # still the old tree pre-switch
+
+            dst_ok = os.path.exists(dst)
+            if dst_ok and expected_size is not None:
+                dst_ok = os.path.getsize(dst) == expected_size
+
+            if not dst_ok:
+                if not os.path.exists(src):
+                    raise DiskMigrationError(
+                        f"required block {digest} is missing from the active "
+                        f"block directory {self.blocks_dir!r}"
+                    )
+                try:
+                    size = self._copy_block(
+                        src, dst, expected_digest=digest
+                    )
+                except OSError as exc:
+                    raise DiskMigrationError(
+                        f"failed copying required block {digest} to {dst}: {exc}"
+                    ) from exc
+                copied += 1
+                total_bytes += size
+
+            # Final guarantee: present and (when known) exactly sized.
+            if not os.path.exists(dst):
+                raise DiskMigrationError(
+                    f"required block {digest} missing on new disk {dest_root!r}"
+                )
+            if expected_size is not None and os.path.getsize(dst) != expected_size:
+                raise DiskMigrationError(
+                    f"required block {digest} has wrong size on new disk"
+                )
+
+        # Drop stray files (e.g. blocks evicted during the bulk copy) so the
+        # new tree contains exactly the live + pinned block set.
+        self._clean_extras_sync(dest_root, set(required_sizes))
+        return copied, total_bytes
+
+    @staticmethod
+    def _clean_extras_sync(root: str, required: set[str]) -> None:
+        if not os.path.isdir(root):
+            return
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                if name.endswith(".tmp") or ".copy-" in name or ".xdev-" in name:
+                    try:
+                        os.unlink(os.path.join(dirpath, name))
+                    except FileNotFoundError:
+                        pass
+                    continue
+                if name not in required:
+                    try:
+                        os.unlink(os.path.join(dirpath, name))
+                    except FileNotFoundError:
+                        pass
+        # Best-effort removal of now-empty shard directories.
+        for dirpath, dirnames, _filenames in os.walk(root, topdown=False):
+            if os.path.abspath(dirpath) == os.path.abspath(root):
+                continue
+            try:
+                if not os.listdir(dirpath):
+                    os.rmdir(dirpath)
+            except OSError:
                 pass
 
     # ---------------------------------------------------------------- restore

@@ -12,8 +12,15 @@ services:
       # 定长切块大小（字节），默认 1 MiB
       BACKUP_CHUNK_SIZE: "1048576"
       BACKUP_DATA_DIR: "/data"
+      # 换盘 API 的默认目标：Compose 预先挂载好的新盘。
+      # POST /disk/swap（不带请求体）即把块树迁到 /mnt/newdisk/blocks；
+      # 备份清单始终留在 /data/manifest.json。
+      BACKUP_NEW_DISK_DIR: "/mnt/newdisk"
     volumes:
       - backup-data:/data
+      # 预挂载的新盘（独立命名卷；生产环境可换成宿主机块设备挂载点）
+      - backup-new-disk:/mnt/newdisk
 
 volumes:
   backup-data:
+  backup-new-disk:
